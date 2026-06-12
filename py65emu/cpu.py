@@ -1,8 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-import math
 import functools
-
 
 class Registers:
     """ An object to hold the CPU registers. """
@@ -31,13 +29,12 @@ class Registers:
         return bool(self.p & self.flagBit[flag])
 
     def setFlag(self, flag, v=True):
-        if v:
-            self.p = self.p | self.flagBit[flag]
-        else:
-            self.clearFlag(flag)
+        self.p = (self.p | self.flagBit[flag]) if v else (self.p & (0xff ^ self.flagBit[flag]))
 
     def clearFlag(self, flag):
-        self.p = self.p & (255 - self.flagBit[flag])
+        # Python has a ones-complement operator but no way to indicate bit-width of its
+        # argument; an XOR with 0xff does the same thing, though, in our 8-bit world:
+        self.p = self.p & (0xff ^ self.flagBit[flag])
 
     def clearFlags(self):
         self.p = 0
@@ -121,6 +118,7 @@ class CPU:
         self.r.s = (self.r.s - 1) & 0xff
 
     def stackPushWord(self, v):
+        """The input integer v MUST be in the range [0,65535]."""
         self.stackPush(v >> 8)
         self.stackPush(v & 0xff)
 
@@ -133,12 +131,15 @@ class CPU:
         return self.stackPop() + (self.stackPop() << 8)
 
     def fromBCD(self, v):
-        return (((v & 0xf0) // 0x10) * 10) + (v & 0xf)
+        """The input integer v SHOULD be in the range [0,255] and is expected to be a binary-coded decimal value."""
+        return ((v & 0xf0)>>4) * 10 + (v & 0xf)
 
     def toBCD(self, v):
-        return int(math.floor(v/10))*16 + (v % 10)
+        """The input integer v MUST be in the range [0,99]."""
+        return ((v//10) << 4) | (v % 10)
 
     def fromTwosCom(self, v):
+        """The input integer v SHOULD be in the range [0,255].  Due to the use of 8-bit masks, any more-significant bits in v will be discarded."""
         return (v & 0x7f) - (v & 0x80)
 
     interrupts = {
@@ -169,7 +170,8 @@ class CPU:
     def ax_a(self):
         o = self.nextWord()
         a = o + self.r.x
-        if math.floor(o/0xff) != math.floor(a/0xff):
+        # Test for page cross:
+        if (o & 0xff00) != (a & 0xff00):
             self.cc += 1
 
         return a & 0xffff
@@ -177,7 +179,8 @@ class CPU:
     def ay_a(self):
         o = self.nextWord()
         a = o + self.r.y
-        if math.floor(o/0xff) != math.floor(a/0xff):
+        # Test for page cross:
+        if (o & 0xff00) != (a & 0xff00):
             self.cc += 1
 
         return a & 0xffff
@@ -203,7 +206,8 @@ class CPU:
         o = (self.mmu.read((i + 1) & 0xff) << 8) + self.mmu.read(i)
         a = o + self.r.y
 
-        if math.floor(o/0xff) != math.floor(a/0xff):
+        # Test for page cross:
+        if (o & 0xff00) != (a & 0xff00):
             self.cc += 1
 
         return a & 0xffff
@@ -276,7 +280,7 @@ class CPU:
             ("PL", 2, [0x10], ("N", False)),
             ("MI", 2, [0x30], ("N", True)),
             ("VC", 2, [0x50], ("V", False)),
-            ("VC", 2, [0x70], ("V", True)),
+            ("VS", 2, [0x70], ("V", True)),
             ("CC", 2, [0x90], ("C", False)),
             ("CS", 2, [0xb0], ("C", True)),
             ("NE", 2, [0xd0], ("Z", False)),
@@ -659,10 +663,8 @@ class CPU:
         if self.r.getFlag(v[0]) is v[1]:
             o = self.r.pc
             self.r.pc += self.fromTwosCom(d)
-            if math.floor(o/0xff) == math.floor(self.r.pc/0xff):
-                self.cc += 1
-            else:
-                self.cc += 2
+            # Page cross adds an additional cycle:
+            self.cc += 1 + (1 if ((o & 0xff00) != (self.r.pc & 0xff00)) else 0)
 
     def BRK(self, _):
         self.r.setFlag('B')
@@ -783,27 +785,32 @@ class CPU:
                 self.r.p = self.r.p | 0b00100000
 
     def ROL(self, a):
+        # Allow v_new to spill into 9-bits and the Carry flag will be in bit 8
+        # (this was also done in ASL)
         if a == "a":
-            v_old = self.r.a
-            self.r.a = v_new = ((v_old << 1) + self.r.getFlag('C')) & 0xff
+            v_new = (v_old << 1) | self.r.getFlag('C')
+            self.r.a = v_new & 0xff
         else:
-            v_old = self.mmu.read(a)
-            v_new = ((v_old << 1) + self.r.getFlag('C')) & 0xff
-            self.mmu.write(a, v_new)
-
-        self.r.setFlag('C', v_old & 0x80)
-        self.r.ZN(v_new)
+            v_new = (self.mmu.read(a) << 1) | self.r.getFlag('C')
+            self.mmu.write(a, v_new & 0xff)
+        # Carry bit value is in bit 8:
+        self.r.setFlag('C', v_new & 0x100)
+        self.r.ZN(v_new & 0xff)
 
     def ROR(self, a):
+        # The existing Carry flag will shift into bit 7:
+        c_bit = self.r.getFlag('C') << 7
         if a == "a":
-            v_old = self.r.a
-            self.r.a = v_new = ((v_old >> 1) + self.r.getFlag('C')*0x80) & 0xff
+            # The new Carry flag comes from bit 0 of A:
+            self.r.setFlag('C', self.r.a & 0x01)
+            self.r.a = v_new = (c_bit | (self.r.a >> 1)) & 0xff
         else:
             v_old = self.mmu.read(a)
-            v_new = ((v_old >> 1) + self.r.getFlag('C')*0x80) & 0xff
+            # The new Carry flag comes from bit 0 of the operand:
+            self.r.setFlag('C', v_old & 0x01)
+            v_new = (c_bit | (v_old >> 1)) & 0xff
             self.mmu.write(a, v_new)
-
-        self.r.setFlag('C', v_old & 0x01)
+            
         self.r.ZN(v_new)
 
     def RTI(self, _):
